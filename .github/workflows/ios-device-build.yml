@@ -1,0 +1,43 @@
+name: iOS device build (unsigned, for a jailbroken phone)
+
+on:
+  push:
+    branches: [ios-device]
+
+jobs:
+  device:
+    runs-on: macos-15-intel
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode version
+        run: xcodebuild -version
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate the Xcode project
+        working-directory: ios/PhoneBox
+        run: xcodegen generate
+      - name: Build for iPhone (arm64, no signing)
+        working-directory: ios/PhoneBox
+        run: |
+          xcodebuild \
+            -project PhoneBox.xcodeproj \
+            -scheme PhoneBox \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Pack the app
+        working-directory: ios/PhoneBox/build/Build/Products/Release-iphoneos
+        run: |
+          set -eu
+          test -f PhoneBox.app/www/index.html
+          lipo -info PhoneBox.app/PhoneBox
+          tar -czf $GITHUB_WORKSPACE/PhoneBox-ios-device.tar.gz PhoneBox.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonebox-ios-device
+          path: PhoneBox-ios-device.tar.gz
