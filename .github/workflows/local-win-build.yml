@@ -2,6 +2,8 @@ name: Local Windows agent build (Claude quota from logs)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [claude-logs-only]
 
 jobs:
   agent:
