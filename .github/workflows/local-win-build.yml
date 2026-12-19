@@ -18,7 +18,7 @@ jobs:
           grep -q "if (ClaudeLogsOnly) { ClaudeFromLogs(nowMs); return; }" agent/PhoneBox.Agent/QuotaMonitor.cs
           grep -q "if (ClaudeLogsOnly) return (ClaudeResult.Failed, null);" agent/PhoneBox.Agent/QuotaMonitor.cs
       - name: Publish
-        run: dotnet publish agent/PhoneBox.Agent -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o out --nologo
+        run: dotnet publish agent/PhoneBox.Agent -c Release -f net10.0-windows10.0.19041.0 -r win-x64 --self-contained true -p:PublishSingleFile=true -o out --nologo
       - uses: actions/upload-artifact@v4
         with:
           name: PhoneBoxAgent-win-x64-logsonly
