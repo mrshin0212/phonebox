@@ -132,6 +132,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
 
     private Func<string?>? KeychainReader()
     {
+        if (ClaudeLogsOnly) return null;
         if (ReadKeychain is not null) return ReadKeychain;
 #if !WINDOWS
         var service = KeychainService ?? (CredentialsPath == DefaultCredentialsPath ? "Claude Code-credentials" : null);
@@ -716,6 +717,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     /// <summary>One pass of the usage loop for Claude, at wall-clock time <paramref name="nowMs"/>.</summary>
     internal async Task ClaudeTickAsync(long nowMs, CancellationToken ct)
     {
+        if (ClaudeLogsOnly) { ClaudeFromLogs(nowMs); return; }
         // The sign-in is read when a request is due, and once a minute while waiting for Claude Code to renew an
         // expired or refused token (on macOS each read starts the `security` tool).
         // The schedule is wall-clock time, shared with other agents through a file. A clock set back (an NTP correction,
@@ -875,6 +877,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
 
     internal async Task ExtraClaudeTickAsync(IReadOnlyList<ClaudeCredentialDir> dirs, long nowMs, CancellationToken ct)
     {
+        if (ClaudeLogsOnly) return;
         var view = new List<QuotaProvider>();
         var keep = new HashSet<string>();
         var clock = System.Diagnostics.Stopwatch.StartNew(); // accounts are read one after another: each gets its own start time
@@ -992,6 +995,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     /// <summary>Sends the one request and sets <see cref="_claude"/> from its answer.</summary>
     private async Task<(ClaudeResult, TimeSpan?)> FetchClaude(string plan, string token, long nowMs, CancellationToken ct)
     {
+        if (ClaudeLogsOnly) return (ClaudeResult.Failed, null);
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
@@ -1147,6 +1151,74 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     internal const string CheckingPrefix = "Checking Claude usage; next check at ";
 
     /// <summary>On errors, keeps the last good values and attaches the error.</summary>
+    // ---- Local patch (19/12/2026): Claude quota only from what Claude Code itself prints. ----
+    // Anthropic's terms forbid third-party software collecting or intermediating Claude.ai session tokens, so this build
+    // never opens ~/.claude/.credentials.json, the Keychain or api.anthropic.com. It reads the newest `rate_limit_event`
+    // line that `claude -p --output-format stream-json` wrote into the Tram Claude run logs
+    // (PHONEBOX_CLAUDE_RUNS, default ~/work-dashboard/data/runs/<job>/out.log, lines "<time> TAB <json>").
+    private static readonly bool ClaudeLogsOnly = true;
+    private long _claudeLogsReadAt;
+
+    internal static string ClaudeRunsDir =>
+        Environment.GetEnvironmentVariable("PHONEBOX_CLAUDE_RUNS") is { Length: > 0 } d ? d
+            : Path.Combine(Home, "work-dashboard", "data", "runs");
+
+    private void ClaudeFromLogs(long nowMs)
+    {
+        if (_claude is not null && nowMs - _claudeLogsReadAt is >= 0 and < 60_000) return;
+        _claudeLogsReadAt = nowMs;
+        try
+        {
+            var dir = new DirectoryInfo(ClaudeRunsDir);
+            if (!dir.Exists) { _claude = Keep("Claude", "No Claude run logs in " + dir.FullName); return; }
+            var files = dir.EnumerateDirectories()
+                .Select(x => new FileInfo(Path.Combine(x.FullName, "out.log")))
+                .Where(f => f.Exists)
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .Take(40);
+            foreach (var f in files)
+            {
+                string? last = null;
+                using (var fs = new FileStream(f.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs))
+                {
+                    string? line;
+                    while ((line = sr.ReadLine()) is not null)
+                        if (line.Contains("\"rate_limit_event\"", StringComparison.Ordinal)) last = line;
+                }
+                if (last is null) continue;
+                var start = last.IndexOf('{');
+                if (start < 0) continue;
+                List<QuotaLimit> limits = [];
+                try
+                {
+                    using var doc = JsonDocument.Parse(last[start..]);
+                    if (!doc.RootElement.TryGetProperty("rate_limit_info", out var info) || info.ValueKind != JsonValueKind.Object) continue;
+                    var wins = info.TryGetProperty("unifiedWindows", out var w0) && w0.ValueKind == JsonValueKind.Object ? w0 : (JsonElement?)null;
+                    foreach (var (key, label, window) in new[] { ("five_hour", "5-hour session", 18000L), ("seven_day", "Weekly", 604800L) })
+                    {
+                        JsonElement? w = wins is { } ws && ws.TryGetProperty(key, out var wk) && wk.ValueKind == JsonValueKind.Object ? wk
+                            : Str(info, "rateLimitType") == key ? info : null;
+                        if (w is not { } win || Num(win, "utilization") is not { } u) continue;
+                        var resets = Num(win, "resetsAt") is { } r ? (long)(r * 1000) : (long?)null;
+                        var sev = Str(win, "status") switch { "allowed_warning" => "warning", "rejected" => "critical", _ => "normal" };
+                        limits.Add(new QuotaLimit(label, Math.Clamp(u * 100, 0, 100), resets, window, sev));
+                    }
+                }
+                catch (JsonException) { continue; }
+                if (limits.Count == 0) continue;
+                _claude = new QuotaProvider("claude", "Claude", "from Claude Code logs", limits, null,
+                    new DateTimeOffset(f.LastWriteTimeUtc).ToUnixTimeMilliseconds(), null);
+                return;
+            }
+            _claude = Keep("Claude", "No quota event in the Claude run logs yet");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log.LogDebug("claude quota (logs): {Msg}", ex.Message);
+        }
+    }
+
     private QuotaProvider Keep(string plan, string error) =>
         _claude is { Limits.Count: > 0 } prev ? prev with { Plan = plan, Error = error }
             : new QuotaProvider("claude", "Claude", plan, [], null, null, error);
